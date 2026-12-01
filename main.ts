@@ -1,12 +1,14 @@
-// Two-phase (Kociemba) Rubik's Cube solver in erasable TypeScript for Node 22.
-// Written from scratch:
+// Two-phase NISS (Normal-Inverse Scramble Search) Kociemba Rubik's Cube solver
+// in erasable TypeScript for Node 22+. Written from scratch, zero dependencies:
 //  - Cubie model + 120-degree axis rotations for 6-orientation search (3 axes x normal/inverse)
-//  - 16-fold D4h symmetry reduction for compact 2-bit deep pruning tables + exact small-depth hash tables:
-//      * Phase 1: flipSliceSym (64,430) x twist (2,187), 2-bit (35.2 MB), exact 0..8 (lb >= 9)
+//  - Cyclic NISS two-phase search: A * C_ori * B * P2 = I (solution = B + P2 + A),
+//    allowing the Phase-2 (G1) block to appear at any cyclic offset in the solution
+//  - 16-fold D4h symmetry reduction for compact deep pruning tables + L2 small-depth hash tables:
+//      * Phase 1: flipSliceSym (64,430) x twist (2,187), 2-bit (35.2 MB), exact 0..9 (lb >= 10)
 //      * Phase 2: cpSym (2,768) x udep (40,320), 2-bit (27.9 MB), exact 0..10 (lb >= 11)
-//      * Plus exact L2-resident pairwise tables (twist*slice, flip*slice, cp*sp, udep*sp)
-//  - Incremental corner-permutation & slice-edge tracking during Phase 1
-//  - Two-stage deterministic global node budget scheduler across all cubes (never uses clock or randomness)
+//      * Corners: cpSym (2,768) x twist (2,187), 4-bit (3.0 MB), exact 0..11
+//      * Exact L2-resident pairwise tables (twist*slice, flip*slice, cp*sp, udep*sp)
+//  - Multi-stage deterministic global work-budget scheduler (never uses clock or randomness)
 //  - Full internal solution verification and guaranteed fallback.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -172,7 +174,25 @@ for (let f = 0; f < 6; f++) {
   ALL_MOVES.push(m1, m2, m3);
 }
 
+const INV_MOVE = new Uint8Array(18);
+for (let m = 0; m < 18; m++) INV_MOVE[m] = ((m / 3) | 0) * 3 + (2 - (m % 3));
+
 const P2_MOVES = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
+const P2_FACE = new Uint8Array(P2_MOVES.map((m) => (m / 3) | 0));
+const NON_G1_MOVES = [3, 5, 6, 8, 12, 14, 15, 17];
+const ADD3 = new Uint8Array([0, 1, 2, 0, 1, 2]);
+
+// Flat move tables for zero-allocation left-multiplication m * S
+const MV_CP = new Uint8Array(18 * 8);
+const MV_CO = new Uint8Array(18 * 8);
+const MV_EP = new Uint8Array(18 * 12);
+const MV_EO = new Uint8Array(18 * 12);
+for (let m = 0; m < 18; m++) {
+  MV_CP.set(ALL_MOVES[m].cp, m * 8);
+  MV_CO.set(ALL_MOVES[m].co, m * 8);
+  MV_EP.set(ALL_MOVES[m].ep, m * 12);
+  MV_EO.set(ALL_MOVES[m].eo, m * 12);
+}
 
 function applyMoves(c: Cubie, moves: number[]): Cubie {
   let cur = cloneCubie(c);
@@ -395,6 +415,10 @@ for (let n = 0; n <= 12; n++) {
     BINOM[n][k] = BINOM[n - 1][k - 1] + BINOM[n - 1][k];
   }
 }
+const BINOM_FLAT = new Int16Array(13 * 5);
+for (let n = 0; n <= 12; n++) {
+  for (let k = 0; k <= 4; k++) BINOM_FLAT[n * 5 + k] = BINOM[n][k];
+}
 
 function getTwist(co: Uint8Array): number {
   let v = 0;
@@ -443,25 +467,39 @@ function encodePerm(arr: Uint8Array, n: number): number {
   return code;
 }
 
+function encodePermOff(arr: Uint8Array, off: number, n: number): number {
+  let code = 0;
+  for (let i = 0; i < n; i++) {
+    let smaller = 0;
+    const ai = arr[off + i];
+    for (let j = i + 1; j < n; j++) {
+      if (arr[off + j] < ai) smaller++;
+    }
+    code = code * (n - i) + smaller;
+  }
+  return code;
+}
+
+const _decDigits = new Uint8Array(8);
+const _decUsed = new Uint8Array(8);
 function decodePerm(code: number, n: number, out: Uint8Array): void {
-  const digits = new Uint8Array(n);
   for (let i = n - 1; i >= 0; i--) {
     const base = n - i;
-    digits[i] = code % base;
+    _decDigits[i] = code % base;
     code = (code / base) | 0;
   }
-  const used = new Uint8Array(n);
+  _decUsed.fill(0, 0, n);
   for (let i = 0; i < n; i++) {
-    let cnt = digits[i];
+    let cnt = _decDigits[i];
     let val = 0;
     while (true) {
-      if (!used[val]) {
+      if (!_decUsed[val]) {
         if (cnt === 0) break;
         cnt--;
       }
       val++;
     }
-    used[val] = 1;
+    _decUsed[val] = 1;
     out[i] = val;
   }
 }
@@ -472,7 +510,7 @@ function getSlice(ep: Uint8Array): number {
   for (let j = 0; j < 12; j++) {
     if (ep[j] >= 8) {
       k++;
-      comb += BINOM[j][k];
+      comb += BINOM_FLAT[j * 5 + k];
     }
   }
   return 494 - comb;
@@ -495,28 +533,42 @@ function setSlice(ep: Uint8Array, slice: number): void {
   }
 }
 
+const _e4sub = new Uint8Array(4);
 function getEdge4(ep: Uint8Array, base: number, invertComb: boolean): number {
   let comb = 0;
   let k = 0;
-  const sub = new Uint8Array(4);
   for (let j = 0; j < 12; j++) {
     const e = ep[j];
     if (e >= base && e < base + 4) {
-      sub[k] = e - base;
+      _e4sub[k] = e - base;
       k++;
-      comb += BINOM[j][k];
+      comb += BINOM_FLAT[j * 5 + k];
     }
   }
   if (invertComb) comb = 494 - comb;
-  return comb * 24 + encodePerm(sub, 4);
+  return comb * 24 + encodePerm(_e4sub, 4);
+}
+
+function getEdge4Off(ep: Uint8Array, off: number, base: number, invertComb: boolean): number {
+  let comb = 0;
+  let k = 0;
+  for (let j = 0; j < 12; j++) {
+    const e = ep[off + j];
+    if (e >= base && e < base + 4) {
+      _e4sub[k] = e - base;
+      k++;
+      comb += BINOM_FLAT[j * 5 + k];
+    }
+  }
+  if (invertComb) comb = 494 - comb;
+  return comb * 24 + encodePerm(_e4sub, 4);
 }
 
 function setEdge4(ep: Uint8Array, idx: number, base: number, invertComb: boolean): void {
   let comb = (idx / 24) | 0;
   const permIdx = idx % 24;
   if (invertComb) comb = 494 - comb;
-  const sub = new Uint8Array(4);
-  decodePerm(permIdx, 4, sub);
+  decodePerm(permIdx, 4, _e4sub);
 
   ep.fill(255);
   let k = 4;
@@ -524,7 +576,7 @@ function setEdge4(ep: Uint8Array, idx: number, base: number, invertComb: boolean
     if (comb >= BINOM[j][k]) {
       comb -= BINOM[j][k];
       k--;
-      ep[j] = base + sub[k];
+      ep[j] = base + _e4sub[k];
     }
   }
   let filler = 0;
@@ -634,8 +686,9 @@ function initMoveAndSymTables(): void {
   const uSub = new Uint8Array(4);
   const dSub = new Uint8Array(4);
   const full8 = new Uint8Array(8);
+  const isU = new Uint8Array(8);
   for (let uComb = 0; uComb < 70; uComb++) {
-    const isU = new Uint8Array(8);
+    isU.fill(0);
     let rem = uComb;
     let k = 4;
     for (let j = 7; j >= 0 && k > 0; j--) {
@@ -724,15 +777,38 @@ function initMoveAndSymTables(): void {
   fsClass2Raw = Int32Array.from(fsRawList);
   fsClassSelfSym = Uint16Array.from(fsSelfList);
 
-  const uc = createSolvedCubie();
+  // Zero-alloc fast cpConj & udepConj via direct 8-element symmetry permutation maps
+  const symCpF = new Uint8Array(16 * 8);
+  const symCpI = new Uint8Array(16 * 8);
+  const symEpF = new Uint8Array(16 * 8);
+  const symEpI = new Uint8Array(16 * 8);
+  for (let s = 0; s < 16; s++) {
+    const r = s >> 1;
+    const mir = s & 1;
+    for (let i = 0; i < 8; i++) {
+      const cF = mir ? SYM_ROT[r].cp[LR_CP[i]] : SYM_ROT[r].cp[i];
+      const eF = mir ? SYM_ROT[r].ep[LR_EP[i]] : SYM_ROT[r].ep[i];
+      symCpF[s * 8 + i] = cF;
+      symCpI[s * 8 + cF] = i;
+      symEpF[s * 8 + i] = eF;
+      symEpI[s * 8 + eF] = i;
+    }
+  }
   const cpConj = new Uint16Array(N_CP * 16);
+  const pArr = new Uint8Array(8);
+  const cOut = new Uint8Array(8);
+  const eOut = new Uint8Array(8);
   for (let i = 0; i < N_CP; i++) {
-    decodePerm(i, 8, uc.cp);
-    for (let k = 0; k < 8; k++) uc.ep[k] = uc.cp[k];
+    decodePerm(i, 8, pArr);
+    const base = i * 16;
     for (let s = 0; s < 16; s++) {
-      const cc = conjugateCubie(uc, s);
-      cpConj[i * 16 + s] = encodePerm(cc.cp, 8);
-      udepConj[i * 16 + s] = encodePerm(cc.ep.subarray(0, 8), 8);
+      const sb = s * 8;
+      for (let k = 0; k < 8; k++) {
+        cOut[k] = symCpF[sb + pArr[symCpI[sb + k]]];
+        eOut[k] = symEpF[sb + pArr[symEpI[sb + k]]];
+      }
+      cpConj[base + s] = encodePerm(cOut, 8);
+      udepConj[base + s] = encodePerm(eOut, 8);
     }
   }
 
@@ -758,7 +834,7 @@ function initMoveAndSymTables(): void {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Pruning Tables (Pairwise + 2-bit Symmetry-Reduced BFS + Small-Depth Hash)
+// 5. Pruning Tables (Pairwise + 4-bit Corner PDB + 2-bit Deep P1(0..9) & P2)
 // ---------------------------------------------------------------------------
 
 const pruneTwistSlice = new Uint8Array(N_TWIST * N_SLICE);
@@ -766,12 +842,14 @@ const pruneFlipSlice = new Uint8Array(N_FLIP * N_SLICE);
 const pruneCpSp = new Uint8Array(N_CP * N_SP);
 const pruneUdepSp = new Uint8Array(N_UDEP * N_SP);
 
-// 2-bit packed deep tables (better cache footprint: 35.2 MB + 27.9 MB)
-let pruneP1 = new Uint8Array(0); // 0 => dist<=6, 1 => 7, 2 => 8, 3 => >=9
-let pruneP2 = new Uint8Array(0); // 0 => dist<=8, 1 => 9, 2 => 10, 3 => >=11
+// Compact packed deep pruning tables:
+let pruneP1 = new Uint8Array(0); // 2-bit (35.2 MB): 0 => <=7, 1 => 8, 2 => 9, 3 => >=10
+let pruneP2 = new Uint8Array(0); // 2-bit (27.9 MB): 0 => <=8, 1 => 9, 2 => 10, 3 => >=11
+let pruneCorner = new Uint8Array(0); // 4-bit (3.02 MB): exact 0..11 for 8 corners
 
-// Exact small-depth open-addressed hash tables for P1 (dist <= 6, ~74.7K entries)
-// and P2 (dist <= 8, ~149.3K entries).
+// L2-resident exact small-depth hash tables:
+// P1 stores dist <= 6 (~74.7K entries -> 262K table = 1.25 MB; miss returns 7!)
+// P2 stores dist <= 8 (~149.3K entries -> 524K table = 2.5 MB; miss returns 9!)
 const P1_SMALL_MASK = 262143;
 const p1SmallKey = new Int32Array(262144);
 const p1SmallVal = new Uint8Array(262144);
@@ -847,10 +925,105 @@ function buildPairPrune(
   }
 }
 
+function buildCornerPrune(): void {
+  const nCStates = nCpClasses * N_TWIST;
+  pruneCorner = new Uint8Array((nCStates + 1) >> 1);
+  pruneCorner.fill(0xff);
+  const getC4 = (i: number): number => (pruneCorner[i >> 1] >> ((i & 1) << 2)) & 15;
+  const setC4 = (i: number, v: number): void => {
+    const b = i >> 1;
+    const sh = (i & 1) << 2;
+    pruneCorner[b] = (pruneCorner[b] & ~(15 << sh)) | (v << sh);
+  };
+  setC4(0, 0);
+
+  const cpClassMove = new Uint16Array(nCpClasses * 18);
+  for (let cls = 0; cls < nCpClasses; cls++) {
+    const raw = cpClass2Raw[cls];
+    const rBase = raw * 18;
+    const cBase = cls * 18;
+    for (let m = 0; m < 18; m++) cpClassMove[cBase + m] = cp2ClassSym[cpMove[rBase + m]];
+  }
+
+  let visited = 1;
+  for (let d = 0; d < 11 && visited < nCStates; d++) {
+    const nd = d + 1;
+    let found = 0;
+    if (d < 8) {
+      for (let cls = 0; cls < nCpClasses; cls++) {
+        const base = cls * N_TWIST;
+        const mBase = cls * 18;
+        for (let tw = 0; tw < N_TWIST; tw++) {
+          if (getC4(base + tw) !== d) continue;
+          const twBase = tw * 18;
+          for (let m = 0; m < 18; m++) {
+            const cs = cpClassMove[mBase + m];
+            const nCls = cs >>> 4;
+            const nSym = cs & 15;
+            const nTw = twistConj[twistMove[twBase + m] * 16 + nSym];
+            const ni = nCls * N_TWIST + nTw;
+            if (getC4(ni) === 15) {
+              setC4(ni, nd);
+              found++;
+              const sm = cpClassSelfSym[nCls];
+              if (sm !== 1) {
+                const nClsBase = nCls * N_TWIST;
+                const ntBase = nTw * 16;
+                for (let g = 1; g < 16; g++) {
+                  if (((sm >> g) & 1) === 0) continue;
+                  const si = nClsBase + twistConj[ntBase + g];
+                  if (getC4(si) === 15) {
+                    setC4(si, nd);
+                    found++;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      for (let cls = 0; cls < nCpClasses; cls++) {
+        const base = cls * N_TWIST;
+        const mBase = cls * 18;
+        for (let tw = 0; tw < N_TWIST; tw++) {
+          if (getC4(base + tw) !== 15) continue;
+          const twBase = tw * 18;
+          for (let m = 0; m < 18; m++) {
+            const cs = cpClassMove[mBase + m];
+            const nCls = cs >>> 4;
+            const nSym = cs & 15;
+            if (getC4(nCls * N_TWIST + twistConj[twistMove[twBase + m] * 16 + nSym]) === d) {
+              setC4(base + tw, nd);
+              found++;
+              break;
+            }
+          }
+        }
+      }
+    }
+    visited += found;
+  }
+}
+
 function buildDeepPruneP1(): void {
   const totalStates = nFsClasses * N_TWIST;
   pruneP1 = new Uint8Array((totalStates + 3) >> 2);
-  pruneP1.fill(0xff); // 3 => dist >= 9
+  pruneP1.fill(0xff); // 3 => dist >= 10
+
+  // Temporary class-move table for fast BFS (freed when function returns)
+  const fsClassMove = new Uint32Array(nFsClasses * 18);
+  for (let cls = 0; cls < nFsClasses; cls++) {
+    const raw = fsClass2Raw[cls];
+    const fl = (raw / N_SLICE) | 0;
+    const sl = raw - fl * N_SLICE;
+    const fBase = fl * 18;
+    const sBase = sl * 18;
+    const oBase = cls * 18;
+    for (let m = 0; m < 18; m++) {
+      fsClassMove[oBase + m] = fs2ClassSym[flipMove[fBase + m] * N_SLICE + sliceMove[sBase + m]];
+    }
+  }
 
   const set2 = (idx: number, val: number): void => {
     const b = idx >> 2;
@@ -863,11 +1036,11 @@ function buildDeepPruneP1(): void {
   let curFrontier = new Int32Array(1);
   curFrontier[0] = 0;
 
-  const MAX_EXACT = 8;
-  for (let depth = 0; depth < MAX_EXACT; depth++) {
+  // Forward frontier BFS for d = 0..7 (marks d = 1..8; p1Small stores exact d <= 6)
+  for (let depth = 0; depth < 8; depth++) {
     const nextDepth = depth + 1;
-    const code2 = nextDepth <= 6 ? 0 : nextDepth - 6;
-    const storeNext = nextDepth < MAX_EXACT;
+    const code2 = nextDepth <= 7 ? 0 : 1;
+    const storeNext = nextDepth < 8;
     let cap = storeNext ? Math.min(totalStates, Math.max(64, curFrontier.length * 14)) : 0;
     let nextFrontier = storeNext ? new Int32Array(cap) : new Int32Array(0);
     let nextLen = 0;
@@ -877,18 +1050,11 @@ function buildDeepPruneP1(): void {
       const state = curFrontier[i];
       const cls = (state / N_TWIST) | 0;
       const twist = state - cls * N_TWIST;
-      const rawFs = fsClass2Raw[cls];
-      const flip = (rawFs / N_SLICE) | 0;
-      const slice = rawFs - flip * N_SLICE;
-
+      const cBase = cls * 18;
       const tBase = twist * 18;
-      const fBase = flip * 18;
-      const sBase = slice * 18;
 
       for (let m = 0; m < 18; m++) {
-        const nFl = flipMove[fBase + m];
-        const nSl = sliceMove[sBase + m];
-        const nCs = fs2ClassSym[nFl * N_SLICE + nSl];
+        const nCs = fsClassMove[cBase + m];
         const nCls = nCs >>> 4;
         const nSym = nCs & 15;
         const nTwist = twistConj[twistMove[tBase + m] * 16 + nSym];
@@ -933,6 +1099,59 @@ function buildDeepPruneP1(): void {
       }
     }
     curFrontier = storeNext ? nextFrontier.subarray(0, nextLen) : new Int32Array(0);
+  }
+  curFrontier = new Int32Array(0);
+
+  // Forward class-outer scan for d = 8 -> 9 (code 1 -> code 2, skipping 0xff bytes)
+  const nClsBaseArr = new Int32Array(18);
+  const nSymArr = new Int32Array(18);
+  const nSelfArr = new Uint16Array(18);
+  for (let cls = 0; cls < nFsClasses; cls++) {
+    const base = cls * N_TWIST;
+    const cBase = cls * 18;
+    for (let m = 0; m < 18; m++) {
+      const nCs = fsClassMove[cBase + m];
+      const nc = nCs >>> 4;
+      nClsBaseArr[m] = nc * N_TWIST;
+      nSymArr[m] = nCs & 15;
+      nSelfArr[m] = fsClassSelfSym[nc];
+    }
+    let tw = 0;
+    while (tw < N_TWIST) {
+      const idx = base + tw;
+      if ((idx & 3) === 0 && tw + 3 < N_TWIST && pruneP1[idx >> 2] === 0xff) {
+        tw += 4;
+        continue;
+      }
+      if (((pruneP1[idx >> 2] >> ((idx & 3) << 1)) & 3) !== 1) {
+        tw++;
+        continue;
+      }
+      const tBase = tw * 18;
+      for (let m = 0; m < 18; m++) {
+        const nTw = twistConj[twistMove[tBase + m] * 16 + nSymArr[m]];
+        const ni = nClsBaseArr[m] + nTw;
+        const nb = ni >> 2;
+        const nsh = (ni & 3) << 1;
+        const bv = pruneP1[nb];
+        if (((bv >> nsh) & 3) !== 3) continue;
+        pruneP1[nb] = bv ^ (1 << nsh); // 3 (0b11) -> 2 (0b10)
+        const sm = nSelfArr[m];
+        if (sm !== 1) {
+          const ntBase = nTw * 16;
+          const ncBase = nClsBaseArr[m];
+          for (let g = 1; g < 16; g++) {
+            if (((sm >> g) & 1) === 0) continue;
+            const si = ncBase + twistConj[ntBase + g];
+            const sb = si >> 2;
+            const ssh = (si & 3) << 1;
+            const sbv = pruneP1[sb];
+            if (((sbv >> ssh) & 3) === 3) pruneP1[sb] = sbv ^ (1 << ssh);
+          }
+        }
+      }
+      tw++;
+    }
   }
 }
 
@@ -1025,6 +1244,7 @@ function initPruningTables(): void {
   buildPairPrune(pruneFlipSlice, N_FLIP, N_SLICE, flipMove, sliceMove, 18);
   buildPairPrune(pruneCpSp, N_CP, N_SP, cpMove2, spMove2, 10);
   buildPairPrune(pruneUdepSp, N_UDEP, N_SP, udepMove2, spMove2, 10);
+  buildCornerPrune();
   buildDeepPruneP1();
   buildDeepPruneP2();
 }
@@ -1056,11 +1276,7 @@ function transformSolutionToOriginal(moves: number[], axis: number, isInv: boole
   const seq = moves.slice();
   if (isInv) {
     seq.reverse();
-    for (let i = 0; i < seq.length; i++) {
-      const f = (seq[i] / 3) | 0;
-      const p = seq[i] % 3;
-      seq[i] = f * 3 + (2 - p);
-    }
+    for (let i = 0; i < seq.length; i++) seq[i] = INV_MOVE[seq[i]];
   }
   if (axis === 1) {
     for (let i = 0; i < seq.length; i++) {
@@ -1077,37 +1293,71 @@ function transformSolutionToOriginal(moves: number[], axis: number, isInv: boole
 }
 
 // ---------------------------------------------------------------------------
-// 7. Resumable 6-Orientation Two-Phase Cube Solver
+// 7. 6-Orientation NISS Two-Phase Cube Solver
 // ---------------------------------------------------------------------------
 
-const CAN_FOLLOW_P1 = new Uint8Array(7 * 18);
+// Precomputed valid-successor move lists (eliminates CAN_FOLLOW branch in hot loops)
+const NEXT_MOVES_P1 = new Uint8Array(7 * 18);
+const NEXT_LEN_P1 = new Uint8Array(7);
+const NEXT_NONG1 = new Uint8Array(7 * 8);
+const NEXT_NONG1_LEN = new Uint8Array(7);
+const NEXT_MOVES_P2 = new Uint8Array(7 * 10);
+const NEXT_LEN_P2 = new Uint8Array(7);
+
 for (let lf = -1; lf < 6; lf++) {
+  const row = lf + 1;
+  let len1 = 0;
   for (let m = 0; m < 18; m++) {
     const f = (m / 3) | 0;
-    const ok = lf === -1 || (f !== lf && f !== lf - 3);
-    CAN_FOLLOW_P1[(lf + 1) * 18 + m] = ok ? 1 : 0;
+    if (lf === -1 || (f !== lf && f !== lf - 3)) NEXT_MOVES_P1[row * 18 + len1++] = m;
   }
-}
+  NEXT_LEN_P1[row] = len1;
 
-const P2_FACE = new Uint8Array(P2_MOVES.map((m) => (m / 3) | 0));
-const CAN_FOLLOW_P2 = new Uint8Array(7 * 10);
-for (let lf = -1; lf < 6; lf++) {
+  let lenNG = 0;
+  for (let i = 0; i < 8; i++) {
+    const m = NON_G1_MOVES[i];
+    const f = (m / 3) | 0;
+    if (lf === -1 || (f !== lf && f !== lf - 3)) NEXT_NONG1[row * 8 + lenNG++] = m;
+  }
+  NEXT_NONG1_LEN[row] = lenNG;
+
+  let len2 = 0;
   for (let mi = 0; mi < 10; mi++) {
     const f = P2_FACE[mi];
-    const ok = lf === -1 || (f !== lf && f !== lf - 3);
-    CAN_FOLLOW_P2[(lf + 1) * 10 + mi] = ok ? 1 : 0;
+    if (lf === -1 || (f !== lf && f !== lf - 3)) NEXT_MOVES_P2[row * 10 + len2++] = mi;
   }
+  NEXT_LEN_P2[row] = len2;
 }
 
-const NON_G1_MOVES = [3, 5, 6, 8, 12, 14, 15, 17];
+function getP1Heuristic(twist: number, flip: number, slice: number): number {
+  const cs = fs2ClassSym[flip * N_SLICE + slice];
+  const idx = (cs >>> 4) * N_TWIST + twistConj[twist * 16 + (cs & 15)];
+  const c2 = (pruneP1[idx >> 2] >> ((idx & 3) << 1)) & 3;
+  return c2 === 0 ? p1SmallGet(idx) : c2 + 7;
+}
+
+function getP2DeepHeuristic(cp: number, udep: number): number {
+  const cs = cp2ClassSym[cp];
+  const idx = (cs >>> 4) * N_UDEP + udepConj[udep * 16 + (cs & 15)];
+  const c2 = (pruneP2[idx >> 2] >> ((idx & 3) << 1)) & 3;
+  return c2 === 0 ? p2SmallGet(idx) : c2 + 8;
+}
+
+function getCornerHeuristic(cp: number, twist: number): number {
+  const cs = cp2ClassSym[cp];
+  const idx = (cs >>> 4) * N_TWIST + twistConj[twist * 16 + (cs & 15)];
+  return (pruneCorner[idx >> 1] >> ((idx & 1) << 2)) & 15;
+}
 
 interface OrientationState {
   axis: number;
   isInv: boolean;
+  c: Cubie;
+  r1: Cubie;
+  r2: Cubie;
   twist: number;
   flip: number;
   slice: number;
-  // Secondary axis Phase 1 coordinates (for 3-axis optimal pruning when totalRem <= 8)
   t1: number;
   f1: number;
   s1: number;
@@ -1121,36 +1371,22 @@ interface OrientationState {
   minD1: number;
 }
 
-function getP1Heuristic(twist: number, flip: number, slice: number): number {
-  const cs = fs2ClassSym[flip * N_SLICE + slice];
-  const idx = (cs >>> 4) * N_TWIST + twistConj[twist * 16 + (cs & 15)];
-  const c2 = (pruneP1[idx >> 2] >> ((idx & 3) << 1)) & 3;
-  return c2 === 0 ? p1SmallGet(idx) : c2 + 6;
-}
-
-function getP2DeepHeuristic(cp: number, udep: number): number {
-  const cs = cp2ClassSym[cp];
-  const idx = (cs >>> 4) * N_UDEP + udepConj[udep * 16 + (cs & 15)];
-  const c2 = (pruneP2[idx >> 2] >> ((idx & 3) << 1)) & 3;
-  return c2 === 0 ? p2SmallGet(idx) : c2 + 8;
-}
-
-function makeOrientation(c: Cubie, cRot1: Cubie, cRot2: Cubie, axis: number, isInv: boolean): OrientationState {
+function makeOrientation(c: Cubie, r1: Cubie, r2: Cubie, axis: number, isInv: boolean): OrientationState {
   const twist = getTwist(c.co);
   const flip = getFlip(c.eo);
   const e4e = getEdge4(c.ep, 8, true);
   const slice = (e4e / 24) | 0;
-  const t1 = getTwist(cRot1.co);
-  const f1 = getFlip(cRot1.eo);
-  const s1 = getSlice(cRot1.ep);
-  const t2 = getTwist(cRot2.co);
-  const f2 = getFlip(cRot2.eo);
-  const s2 = getSlice(cRot2.ep);
+  const t1 = getTwist(r1.co);
+  const f1 = getFlip(r1.eo);
+  const s1 = getSlice(r1.ep);
+  const t2 = getTwist(r2.co);
+  const f2 = getFlip(r2.eo);
+  const s2 = getSlice(r2.ep);
   const u4e = getEdge4(c.ep, 0, false);
   const d4e = getEdge4(c.ep, 4, false);
   const cp = encodePerm(c.cp, 8);
   const minD1 = getP1Heuristic(twist, flip, slice);
-  return { axis, isInv, twist, flip, slice, t1, f1, s1, t2, f2, s2, e4e, u4e, d4e, cp, minD1 };
+  return { axis, isInv, c, r1, r2, twist, flip, slice, t1, f1, s1, t2, f2, s2, e4e, u4e, d4e, cp, minD1 };
 }
 
 interface CubeJob {
@@ -1160,7 +1396,9 @@ interface CubeJob {
   bestSolution: number[] | null;
   bestLen: number;
   nodesUsed: number;
-  provenLowerBound: number; // proven optimal distance is >= provenLowerBound
+  provenLowerBound: number;
+  // Tracks which (d1Tot, aLen) pairs have already been exhausted at a given capLen
+  doneSplitCap: Map<number, number>;
 }
 
 function createCubeJob(id: string, origCube: Cubie): CubeJob {
@@ -1173,6 +1411,7 @@ function createCubeJob(id: string, origCube: Cubie): CubeJob {
       bestLen: 0,
       nodesUsed: 0,
       provenLowerBound: 0,
+      doneSplitCap: new Map<number, number>(),
     };
   }
   const c0 = origCube;
@@ -1189,8 +1428,12 @@ function createCubeJob(id: string, origCube: Cubie): CubeJob {
     makeOrientation(c2, c0, c1, 2, false),
     makeOrientation(ic2, ic0, ic1, 2, true),
   ];
-  // Initial 3-axis lower bound from all 3 axes of the starting cube
-  const lb = Math.max(orientations[0].minD1, orientations[2].minD1, orientations[4].minD1);
+  const lb = Math.max(
+    orientations[0].minD1,
+    orientations[2].minD1,
+    orientations[4].minD1,
+    getCornerHeuristic(orientations[0].cp, orientations[0].twist),
+  );
   return {
     id,
     origCube,
@@ -1199,50 +1442,108 @@ function createCubeJob(id: string, origCube: Cubie): CubeJob {
     bestLen: 30,
     nodesUsed: 0,
     provenLowerBound: lb,
+    doneSplitCap: new Map<number, number>(),
   };
 }
 
+// Pre-allocated flat stacks for zero-allocation search & NISS premove generation
 const p1Path = new Int32Array(20);
 const p2Path = new Int32Array(20);
+const aPathRev = new Int32Array(12);
 
-// Search a CubeJob for a solution of length <= capLen, over Phase 1 depths [minD1..maxD1],
-// within a deterministic node budget `budget`.
-// Returns { nodes, completed }: completed=true means every depth in [minD1..maxD1] across
-// all 6 orientations finished without hitting `budget` (so if no <= capLen solution was found
-// and minD1..maxD1 covered all possible Phase 1 depths, optimal > capLen is proven!).
-function searchWithCap(
+const stackCp = new Uint8Array(10 * 8);
+const stackCo = new Uint8Array(10 * 8);
+const stackEp = new Uint8Array(10 * 12);
+const stackEo = new Uint8Array(10 * 12);
+const tmpCp1 = new Uint8Array(8);
+const tmpCo1 = new Uint8Array(8);
+const tmpEp1 = new Uint8Array(12);
+const tmpEo1 = new Uint8Array(12);
+const tmpCp2 = new Uint8Array(8);
+const tmpCo2 = new Uint8Array(8);
+const tmpEp2 = new Uint8Array(12);
+const tmpEo2 = new Uint8Array(12);
+
+function applyLeftMovesFast(
+  base: Cubie,
+  aLen: number,
+  rotMap: Uint8Array,
+  outCp: Uint8Array,
+  outCo: Uint8Array,
+  outEp: Uint8Array,
+  outEo: Uint8Array,
+): void {
+  outCp.set(base.cp);
+  outCo.set(base.co);
+  outEp.set(base.ep);
+  outEo.set(base.eo);
+  for (let s = 0; s < aLen; s++) {
+    const m = rotMap[aPathRev[s]];
+    const mcB = m * 8;
+    const meB = m * 12;
+    for (let i = 0; i < 8; i++) {
+      const p = outCp[i];
+      outCp[i] = MV_CP[mcB + p];
+      outCo[i] = ADD3[MV_CO[mcB + p] + outCo[i]];
+    }
+    for (let i = 0; i < 12; i++) {
+      const e = outEp[i];
+      outEp[i] = MV_EP[meB + e];
+      outEo[i] = MV_EO[meB + e] ^ outEo[i];
+    }
+  }
+}
+
+// Search a CubeJob using NISS two-phase: A * C_ori * B * P2 = I (solution = B + P2 + A)
+// with fixed premove length `aLen` and Phase-1 post-move length `b in [minB..maxB]`.
+function searchNiss(
   job: CubeJob,
-  minD1: number,
-  maxD1: number,
+  aLen: number,
+  minB: number,
+  maxB: number,
   capLen: number,
   budget: number,
   stopOnFirstInCap: boolean,
-): { nodes: number; completed: boolean } {
+): { work: number; completed: boolean } {
   let effectiveCap = Math.min(capLen, job.bestLen - 1);
-  if (effectiveCap < job.provenLowerBound || minD1 > maxD1 || minD1 > effectiveCap) {
-    return { nodes: 0, completed: true };
+  if (effectiveCap < job.provenLowerBound || minB > maxB || aLen + minB > effectiveCap) {
+    return { work: 0, completed: true };
   }
 
-  let nodes = 0;
+  // Skip if this exact single (d1Tot, aLen) split was already exhausted at >= effectiveCap
+  const splitKey = minB === maxB ? ((aLen + minB) << 4) | aLen : -1;
+  if (splitKey >= 0) {
+    const prevCap = job.doneSplitCap.get(splitKey);
+    if (prevCap !== undefined && prevCap >= effectiveCap) {
+      return { work: 0, completed: true };
+    }
+  }
+  const initialCap = effectiveCap;
+
+  let work = 0;
   let curLimit = budget;
   let curOri: OrientationState = job.orientations[0];
-  let curD1 = minD1;
+  let curBLen = minB;
+  let curStartU4e = 0;
+  let curStartD4e = 0;
   let foundInCap = false;
 
   function searchP2(cp: number, udep: number, sp: number, rem: number, lastFace: number, depth: number): boolean {
     if (rem === 0) return cp === 0 && udep === 0 && sp === 0;
 
-    nodes++;
-    if (nodes >= curLimit && job.bestSolution !== null) return false;
+    work++;
+    if (work >= curLimit && job.bestSolution !== null) return false;
 
     const cpBase = cp * 10;
     const udBase = udep * 10;
     const spBase = sp * 10;
-    const allowBase = (lastFace + 1) * 10;
+    const row = lastFace + 1;
+    const mOff = row * 10;
+    const mLen = NEXT_LEN_P2[row];
     const nRem = rem - 1;
 
-    for (let mi = 0; mi < 10; mi++) {
-      if (!CAN_FOLLOW_P2[allowBase + mi]) continue;
+    for (let k = 0; k < mLen; k++) {
+      const mi = NEXT_MOVES_P2[mOff + k];
       const nCp = cpMove2[cpBase + mi];
       const nSp = spMove2[spBase + mi];
       if (pruneCpSp[nCp * N_SP + nSp] > nRem) continue;
@@ -1261,15 +1562,17 @@ function searchWithCap(
 
       p2Path[depth] = P2_MOVES[mi];
       if (searchP2(nCp, nUd, nSp, nRem, P2_FACE[mi], depth + 1)) return true;
-      if (nodes >= curLimit && job.bestSolution !== null) return false;
+      if (work >= curLimit && job.bestSolution !== null) return false;
     }
     return false;
   }
 
-  function recordSolution(d1: number, d2: number): void {
-    const raw = new Array<number>(d1 + d2);
-    for (let i = 0; i < d1; i++) raw[i] = p1Path[i];
-    for (let i = 0; i < d2; i++) raw[d1 + i] = p2Path[i];
+  function recordSolution(bLen: number, d2: number): void {
+    const raw = new Array<number>(bLen + d2 + aLen);
+    let idx = 0;
+    for (let i = 0; i < bLen; i++) raw[idx++] = p1Path[i];
+    for (let i = 0; i < d2; i++) raw[idx++] = p2Path[i];
+    for (let i = aLen - 1; i >= 0; i--) raw[idx++] = aPathRev[i];
     const cand = transformSolutionToOriginal(raw, curOri.axis, curOri.isInv);
     if (cand.length < job.bestLen && isSolvedCubie(applyMoves(job.origCube, cand))) {
       job.bestSolution = cand;
@@ -1279,16 +1582,16 @@ function searchWithCap(
     }
   }
 
-  function tryPhase2(d1: number, lastFace: number, cp: number, sp: number): void {
-    const maxD2 = effectiveCap - d1;
+  function tryPhase2(bLen: number, lastFace: number, cp: number, sp: number): void {
+    const maxD2 = effectiveCap - aLen - bLen;
     if (maxD2 < 0) return;
 
     const lb1 = pruneCpSp[cp * N_SP + sp];
     if (lb1 > maxD2) return;
 
-    let u4e = curOri.u4e;
-    let d4e = curOri.d4e;
-    for (let i = 0; i < d1; i++) {
+    let u4e = curStartU4e;
+    let d4e = curStartD4e;
+    for (let i = 0; i < bLen; i++) {
       const m = p1Path[i];
       u4e = u4eMove[u4e * 18 + m];
       d4e = d4eMove[d4e * 18 + m];
@@ -1306,7 +1609,7 @@ function searchWithCap(
     for (let d2 = lb; d2 <= maxD2; d2++) {
       if (d2 === 0) {
         if (cp === 0 && udep === 0 && sp === 0) {
-          recordSolution(d1, 0);
+          recordSolution(bLen, 0);
           return;
         }
         continue;
@@ -1336,16 +1639,16 @@ function searchWithCap(
 
         p2Path[0] = P2_MOVES[mi];
         if (searchP2(nCp, nUd, nSp, nRem, f, 1)) {
-          recordSolution(d1, d2);
+          recordSolution(bLen, d2);
           return;
         }
-        if (nodes >= curLimit && job.bestSolution !== null) return;
+        if (work >= curLimit && job.bestSolution !== null) return;
       }
-      if (nodes >= curLimit && job.bestSolution !== null) return;
+      if (work >= curLimit && job.bestSolution !== null) return;
     }
   }
 
-  function searchP1(
+  function searchB(
     twist: number,
     flip: number,
     slice: number,
@@ -1361,22 +1664,19 @@ function searchWithCap(
     lastFace: number,
     depth: number,
   ): void {
-    if (nodes >= curLimit && job.bestSolution !== null) return;
-    if (stopOnFirstInCap && foundInCap) return;
-    if (curD1 > effectiveCap) return;
+    if (work >= curLimit && job.bestSolution !== null) return;
+    if ((stopOnFirstInCap && foundInCap) || aLen + curBLen > effectiveCap) return;
 
     if (rem === 0) {
       if (twist === 0 && flip === 0 && slice === 0) {
-        tryPhase2(curD1, lastFace, cp, e4e);
+        tryPhase2(curBLen, lastFace, cp, e4e);
       }
       return;
     }
 
-    // For d1 <= 12, avoid passing through G1 early (already searched at smaller d1).
-    // For d1 >= 13, allow transient G1 visits so the optimal proof is 100% complete.
-    if (curD1 <= 12 && twist === 0 && flip === 0 && slice === 0) return;
+    if (aLen === 0 && curBLen <= 12 && twist === 0 && flip === 0 && slice === 0) return;
 
-    nodes++;
+    work++;
     const tBase = twist * 18;
     const fBase = flip * 18;
     const sBase = slice * 18;
@@ -1388,166 +1688,316 @@ function searchWithCap(
     const s2Base = s2 * 18;
     const cpBase = cp * 18;
     const eBase = e4e * 18;
-    const allowBase = (lastFace + 1) * 18;
+    const row = lastFace + 1;
     const nRem = rem - 1;
+    const curTotalRem = effectiveCap - aLen - 1 - depth;
 
     if (nRem === 0) {
-      for (let i = 0; i < 8; i++) {
-        const m = NON_G1_MOVES[i];
-        if (!CAN_FOLLOW_P1[allowBase + m]) continue;
+      if (curTotalRem < 0) return;
+      const ngOff = row * 8;
+      const ngLen = NEXT_NONG1_LEN[row];
+      for (let i = 0; i < ngLen; i++) {
+        const m = NEXT_NONG1[ngOff + i];
         if (twistMove[tBase + m] !== 0) continue;
-        if (flipMove[fBase + m] !== 0) continue;
         if (sliceMove[sBase + m] !== 0) continue;
+        if (flipMove[fBase + m] !== 0) continue;
 
-        const curTotalRem = effectiveCap - 1 - depth;
-        if (curTotalRem < 0) return;
-        if (curTotalRem < 9) {
+        const nCp = cpMove[cpBase + m];
+        if (curTotalRem < 11) {
+          const ccs = cp2ClassSym[nCp];
+          const ci = (ccs >>> 4) * N_TWIST + twistConj[ccs & 15];
+          if (((pruneCorner[ci >> 1] >> ((ci & 1) << 2)) & 15) > curTotalRem) continue;
+        }
+        if (curTotalRem < 10) {
           const m1 = MOVE_ROT1[m];
           const nT1 = twistMove[t1Base + m1];
           const nS1 = sliceMove[s1Base + m1];
-          if (curTotalRem <= 6 && pruneTwistSlice[nT1 * N_SLICE + nS1] > curTotalRem) continue;
+          if (curTotalRem <= 7 && pruneTwistSlice[nT1 * N_SLICE + nS1] > curTotalRem) continue;
           const nF1 = flipMove[f1Base + m1];
-          if (curTotalRem <= 6 && pruneFlipSlice[nF1 * N_SLICE + nS1] > curTotalRem) continue;
+          if (curTotalRem <= 7 && pruneFlipSlice[nF1 * N_SLICE + nS1] > curTotalRem) continue;
           const cs1 = fs2ClassSym[nF1 * N_SLICE + nS1];
           const idx1 = (cs1 >>> 4) * N_TWIST + twistConj[nT1 * 16 + (cs1 & 15)];
           const c21 = (pruneP1[idx1 >> 2] >> ((idx1 & 3) << 1)) & 3;
           if (c21 !== 0) {
-            if (c21 + 6 > curTotalRem) continue;
-          } else if (curTotalRem < 6 && p1SmallGet(idx1) > curTotalRem) {
+            if (c21 + 7 > curTotalRem) continue;
+          } else if (curTotalRem <= 6 && p1SmallGet(idx1) > curTotalRem) {
             continue;
           }
 
           const m2 = MOVE_ROT2[m];
           const nT2 = twistMove[t2Base + m2];
           const nS2 = sliceMove[s2Base + m2];
-          if (curTotalRem <= 6 && pruneTwistSlice[nT2 * N_SLICE + nS2] > curTotalRem) continue;
+          if (curTotalRem <= 7 && pruneTwistSlice[nT2 * N_SLICE + nS2] > curTotalRem) continue;
           const nF2 = flipMove[f2Base + m2];
-          if (curTotalRem <= 6 && pruneFlipSlice[nF2 * N_SLICE + nS2] > curTotalRem) continue;
+          if (curTotalRem <= 7 && pruneFlipSlice[nF2 * N_SLICE + nS2] > curTotalRem) continue;
           const cs2 = fs2ClassSym[nF2 * N_SLICE + nS2];
           const idx2 = (cs2 >>> 4) * N_TWIST + twistConj[nT2 * 16 + (cs2 & 15)];
           const c22 = (pruneP1[idx2 >> 2] >> ((idx2 & 3) << 1)) & 3;
           if (c22 !== 0) {
-            if (c22 + 6 > curTotalRem) continue;
-          } else if (curTotalRem < 6 && p1SmallGet(idx2) > curTotalRem) {
+            if (c22 + 7 > curTotalRem) continue;
+          } else if (curTotalRem <= 6 && p1SmallGet(idx2) > curTotalRem) {
             continue;
           }
         }
         p1Path[depth] = m;
-        tryPhase2(curD1, (m / 3) | 0, cpMove[cpBase + m], e4eMove[eBase + m]);
-        if ((stopOnFirstInCap && foundInCap) || curD1 > effectiveCap) return;
-        if (nodes >= curLimit && job.bestSolution !== null) return;
+        tryPhase2(curBLen, (m / 3) | 0, nCp, e4eMove[eBase + m]);
+        if ((stopOnFirstInCap && foundInCap) || aLen + curBLen > effectiveCap) return;
+        if (work >= curLimit && job.bestSolution !== null) return;
       }
       return;
     }
 
-    for (let m = 0; m < 18; m++) {
-      if (!CAN_FOLLOW_P1[allowBase + m]) continue;
+    const mOff = row * 18;
+    const mLen = NEXT_LEN_P1[row];
+    for (let k = 0; k < mLen; k++) {
+      const m = NEXT_MOVES_P1[mOff + k];
       const nT = twistMove[tBase + m];
       const nS = sliceMove[sBase + m];
-      const nF = flipMove[fBase + m];
 
-      if (nRem < 9) {
-        if (nRem <= 6 && pruneTwistSlice[nT * N_SLICE + nS] > nRem) continue;
-        if (nRem <= 6 && pruneFlipSlice[nF * N_SLICE + nS] > nRem) continue;
+      if (nRem <= 7 && pruneTwistSlice[nT * N_SLICE + nS] > nRem) continue;
+      const nF = flipMove[fBase + m];
+      if (nRem < 10) {
+        if (nRem <= 7 && pruneFlipSlice[nF * N_SLICE + nS] > nRem) continue;
         const cs = fs2ClassSym[nF * N_SLICE + nS];
         const idx = (cs >>> 4) * N_TWIST + twistConj[nT * 16 + (cs & 15)];
         const c2 = (pruneP1[idx >> 2] >> ((idx & 3) << 1)) & 3;
         if (c2 !== 0) {
-          if (c2 + 6 > nRem) continue;
-        } else if (nRem < 6 && p1SmallGet(idx) > nRem) {
+          if (c2 + 7 > nRem) continue;
+        } else if (nRem <= 6 && p1SmallGet(idx) > nRem) {
           continue;
         }
       }
 
+      const nCp = cpMove[cpBase + m];
+      if (curTotalRem <= 9) {
+        const ccs = cp2ClassSym[nCp];
+        const ci = (ccs >>> 4) * N_TWIST + twistConj[nT * 16 + (ccs & 15)];
+        if (((pruneCorner[ci >> 1] >> ((ci & 1) << 2)) & 15) > curTotalRem) continue;
+      }
+
       const m1 = MOVE_ROT1[m];
       const nT1 = twistMove[t1Base + m1];
-      const nF1 = flipMove[f1Base + m1];
       const nS1 = sliceMove[s1Base + m1];
-
-      const curTotalRem = effectiveCap - 1 - depth;
-      if (curTotalRem < 9) {
-        if (curTotalRem <= 6 && pruneTwistSlice[nT1 * N_SLICE + nS1] > curTotalRem) continue;
-        if (curTotalRem <= 6 && pruneFlipSlice[nF1 * N_SLICE + nS1] > curTotalRem) continue;
+      if (curTotalRem <= 7 && pruneTwistSlice[nT1 * N_SLICE + nS1] > curTotalRem) continue;
+      const nF1 = flipMove[f1Base + m1];
+      if (curTotalRem < 10) {
+        if (curTotalRem <= 7 && pruneFlipSlice[nF1 * N_SLICE + nS1] > curTotalRem) continue;
         const cs1 = fs2ClassSym[nF1 * N_SLICE + nS1];
         const idx1 = (cs1 >>> 4) * N_TWIST + twistConj[nT1 * 16 + (cs1 & 15)];
         const c21 = (pruneP1[idx1 >> 2] >> ((idx1 & 3) << 1)) & 3;
         if (c21 !== 0) {
-          if (c21 + 6 > curTotalRem) continue;
-        } else if (curTotalRem < 6 && p1SmallGet(idx1) > curTotalRem) {
+          if (c21 + 7 > curTotalRem) continue;
+        } else if (curTotalRem <= 6 && p1SmallGet(idx1) > curTotalRem) {
           continue;
         }
       }
 
       const m2 = MOVE_ROT2[m];
       const nT2 = twistMove[t2Base + m2];
-      const nF2 = flipMove[f2Base + m2];
       const nS2 = sliceMove[s2Base + m2];
-
-      if (curTotalRem < 9) {
-        if (curTotalRem <= 6 && pruneTwistSlice[nT2 * N_SLICE + nS2] > curTotalRem) continue;
-        if (curTotalRem <= 6 && pruneFlipSlice[nF2 * N_SLICE + nS2] > curTotalRem) continue;
+      if (curTotalRem <= 7 && pruneTwistSlice[nT2 * N_SLICE + nS2] > curTotalRem) continue;
+      const nF2 = flipMove[f2Base + m2];
+      if (curTotalRem < 10) {
+        if (curTotalRem <= 7 && pruneFlipSlice[nF2 * N_SLICE + nS2] > curTotalRem) continue;
         const cs2 = fs2ClassSym[nF2 * N_SLICE + nS2];
         const idx2 = (cs2 >>> 4) * N_TWIST + twistConj[nT2 * 16 + (cs2 & 15)];
         const c22 = (pruneP1[idx2 >> 2] >> ((idx2 & 3) << 1)) & 3;
         if (c22 !== 0) {
-          if (c22 + 6 > curTotalRem) continue;
-        } else if (curTotalRem < 6 && p1SmallGet(idx2) > curTotalRem) {
+          if (c22 + 7 > curTotalRem) continue;
+        } else if (curTotalRem <= 6 && p1SmallGet(idx2) > curTotalRem) {
           continue;
         }
       }
 
       p1Path[depth] = m;
-      searchP1(
+      searchB(
         nT, nF, nS,
         nT1, nF1, nS1,
         nT2, nF2, nS2,
-        cpMove[cpBase + m], e4eMove[eBase + m],
+        nCp, e4eMove[eBase + m],
         nRem, (m / 3) | 0, depth + 1,
       );
-      if ((stopOnFirstInCap && foundInCap) || curD1 > effectiveCap) return;
-      if (nodes >= curLimit && job.bestSolution !== null) return;
+      if ((stopOnFirstInCap && foundInCap) || aLen + curBLen > effectiveCap) return;
+      if (work >= curLimit && job.bestSolution !== null) return;
+    }
+  }
+
+  // Zero-allocation inside-out generation of premoves A = aPathRev[aLen-1] * ... * aPathRev[0]
+  function genA(depth: number, lastFace: number): void {
+    if (work >= curLimit && job.bestSolution !== null) return;
+    if ((stopOnFirstInCap && foundInCap) || aLen + minB > effectiveCap) return;
+    const prevC = depth * 8;
+    const prevE = depth * 12;
+    const row = lastFace + 1;
+
+    if (depth === aLen - 1) {
+      const bLim = Math.min(maxB, effectiveCap - aLen);
+      work += bLim >= 9 ? 4 : bLim === 8 ? 2 : 1;
+      const remTotal = effectiveCap - aLen;
+      const ngOff = row * 8;
+      const ngLen = NEXT_NONG1_LEN[row];
+      for (let i = 0; i < ngLen; i++) {
+        const m = NEXT_NONG1[ngOff + i];
+        const mcB = m * 8;
+        const meB = m * 12;
+
+        let tw = 0;
+        for (let j = 0; j < 7; j++) {
+          tw = tw * 3 + ADD3[MV_CO[mcB + stackCp[prevC + j]] + stackCo[prevC + j]];
+        }
+        let comb = 0;
+        let k = 0;
+        for (let j = 0; j < 12; j++) {
+          if (MV_EP[meB + stackEp[prevE + j]] >= 8) {
+            k++;
+            comb += BINOM_FLAT[j * 5 + k];
+          }
+        }
+        const sl = 494 - comb;
+        if (bLim <= 7 && pruneTwistSlice[tw * N_SLICE + sl] > bLim) continue;
+
+        let fl = 0;
+        for (let j = 0; j < 11; j++) {
+          fl = (fl << 1) | (MV_EO[meB + stackEp[prevE + j]] ^ stackEo[prevE + j]);
+        }
+        if (bLim <= 7 && pruneFlipSlice[fl * N_SLICE + sl] > bLim) continue;
+
+        let p1Lb = 0;
+        if (bLim < 10) {
+          const cs = fs2ClassSym[fl * N_SLICE + sl];
+          const idx = (cs >>> 4) * N_TWIST + twistConj[tw * 16 + (cs & 15)];
+          const c2 = (pruneP1[idx >> 2] >> ((idx & 3) << 1)) & 3;
+          p1Lb = c2 === 0 ? (bLim <= 6 ? p1SmallGet(idx) : 0) : c2 + 7;
+          if (p1Lb > bLim) continue;
+        }
+
+        const nxtC = prevC + 8;
+        const nxtE = prevE + 12;
+        for (let j = 0; j < 8; j++) stackCp[nxtC + j] = MV_CP[mcB + stackCp[prevC + j]];
+        const cp = encodePermOff(stackCp, nxtC, 8);
+        if (remTotal <= 10 && getCornerHeuristic(cp, tw) > remTotal) continue;
+
+        aPathRev[depth] = m;
+        applyLeftMovesFast(curOri.r1, aLen, MOVE_ROT1, tmpCp1, tmpCo1, tmpEp1, tmpEo1);
+        const t1 = getTwist(tmpCo1);
+        const f1 = getFlip(tmpEo1);
+        const s1 = getSlice(tmpEp1);
+        if (remTotal < 10 && getP1Heuristic(t1, f1, s1) > remTotal) continue;
+
+        applyLeftMovesFast(curOri.r2, aLen, MOVE_ROT2, tmpCp2, tmpCo2, tmpEp2, tmpEo2);
+        const t2 = getTwist(tmpCo2);
+        const f2 = getFlip(tmpEo2);
+        const s2 = getSlice(tmpEp2);
+        if (remTotal < 10 && getP1Heuristic(t2, f2, s2) > remTotal) continue;
+
+        for (let j = 0; j < 12; j++) stackEp[nxtE + j] = MV_EP[meB + stackEp[prevE + j]];
+        const e4e = getEdge4Off(stackEp, nxtE, 8, true);
+        curStartU4e = getEdge4Off(stackEp, nxtE, 0, false);
+        curStartD4e = getEdge4Off(stackEp, nxtE, 4, false);
+
+        const bStart = p1Lb > minB ? p1Lb : minB;
+        for (let b = bStart; b <= maxB && aLen + b <= effectiveCap; b++) {
+          curBLen = b;
+          searchB(tw, fl, sl, t1, f1, s1, t2, f2, s2, cp, e4e, b, -1, 0);
+          if ((stopOnFirstInCap && foundInCap) || (work >= curLimit && job.bestSolution !== null)) return;
+        }
+      }
+      return;
+    }
+
+    const nxtC = prevC + 8;
+    const nxtE = prevE + 12;
+    const mOff = row * 18;
+    const mLen = NEXT_LEN_P1[row];
+    for (let k = 0; k < mLen; k++) {
+      const m = NEXT_MOVES_P1[mOff + k];
+      const mcB = m * 8;
+      const meB = m * 12;
+      for (let j = 0; j < 8; j++) {
+        const p = stackCp[prevC + j];
+        stackCp[nxtC + j] = MV_CP[mcB + p];
+        stackCo[nxtC + j] = ADD3[MV_CO[mcB + p] + stackCo[prevC + j]];
+      }
+      for (let j = 0; j < 12; j++) {
+        const e = stackEp[prevE + j];
+        stackEp[nxtE + j] = MV_EP[meB + e];
+        stackEo[nxtE + j] = MV_EO[meB + e] ^ stackEo[prevE + j];
+      }
+      aPathRev[depth] = m;
+      genA(depth + 1, (m / 3) | 0);
+      if ((stopOnFirstInCap && foundInCap) || (work >= curLimit && job.bestSolution !== null)) return;
     }
   }
 
   let completed = true;
-  for (let d1 = minD1; d1 <= maxD1 && d1 <= effectiveCap; d1++) {
-    if (stopOnFirstInCap && foundInCap) break;
-    if (nodes >= budget && job.bestSolution !== null) {
-      completed = false;
-      break;
-    }
-    curD1 = d1;
-
-    for (let oi = 0; oi < 6; oi++) {
-      const ori = job.orientations[oi];
-      if (ori.minD1 > d1) continue;
-      if ((stopOnFirstInCap && foundInCap) || d1 > effectiveCap) break;
-      if (nodes >= budget && job.bestSolution !== null) {
+  if (aLen === 0) {
+    // Depth-outer across orientations for standard a=0 search
+    for (let b = minB; b <= maxB && b <= effectiveCap; b++) {
+      if (stopOnFirstInCap && foundInCap) break;
+      if (work >= budget && job.bestSolution !== null) {
         completed = false;
         break;
       }
-      const remBudget = budget - nodes;
-      const share = Math.max(1, Math.floor(remBudget / (6 - oi)));
-      curLimit = nodes + share;
-      curOri = ori;
-      searchP1(
-        ori.twist, ori.flip, ori.slice,
-        ori.t1, ori.f1, ori.s1,
-        ori.t2, ori.f2, ori.s2,
-        ori.cp, ori.e4e, d1, -1, 0,
-      );
-      if (nodes >= curLimit && !(stopOnFirstInCap && foundInCap) && d1 <= effectiveCap) {
+      curBLen = b;
+      for (let oi = 0; oi < 6; oi++) {
+        const ori = job.orientations[oi];
+        if (ori.minD1 > b) continue;
+        if ((stopOnFirstInCap && foundInCap) || b > effectiveCap) break;
+        if (work >= budget && job.bestSolution !== null) {
+          completed = false;
+          break;
+        }
+        const remBudget = budget - work;
+        const share = Math.max(1, Math.floor(remBudget / (6 - oi)));
+        curLimit = work + share;
+        curOri = ori;
+        curStartU4e = ori.u4e;
+        curStartD4e = ori.d4e;
+        searchB(
+          ori.twist, ori.flip, ori.slice,
+          ori.t1, ori.f1, ori.s1,
+          ori.t2, ori.f2, ori.s2,
+          ori.cp, ori.e4e, b, -1, 0,
+        );
+        if (work >= curLimit && !(stopOnFirstInCap && foundInCap) && b <= effectiveCap) {
+          completed = false;
+        }
+      }
+    }
+  } else {
+    // Single-pass genA per orientation across all b in [minB..maxB]
+    for (let oi = 0; oi < 6; oi++) {
+      if ((stopOnFirstInCap && foundInCap) || aLen + minB > effectiveCap) break;
+      if (work >= budget && job.bestSolution !== null) {
+        completed = false;
+        break;
+      }
+      const remBudget = budget - work;
+      const share = Math.min(remBudget, Math.max(1, Math.floor((remBudget * 3) / (2 * (6 - oi)))));
+      curLimit = work + share;
+      curOri = job.orientations[oi];
+      stackCp.set(curOri.c.cp, 0);
+      stackCo.set(curOri.c.co, 0);
+      stackEp.set(curOri.c.ep, 0);
+      stackEo.set(curOri.c.eo, 0);
+      genA(0, -1);
+      if (work >= curLimit && !(stopOnFirstInCap && foundInCap) && aLen + minB <= effectiveCap) {
         completed = false;
       }
     }
   }
 
-  job.nodesUsed += nodes;
-  return { nodes, completed };
+  if (completed && splitKey >= 0 && !(stopOnFirstInCap && foundInCap)) {
+    const prev = job.doneSplitCap.get(splitKey) ?? -1;
+    if (initialCap > prev) job.doneSplitCap.set(splitKey, initialCap);
+  }
+
+  job.nodesUsed += work;
+  return { work, completed };
 }
 
 // ---------------------------------------------------------------------------
-// 8. Entry point — 3-Stage Depth-Ordered Deterministic Scheduler
+// 8. Entry point — 4-Stage Deterministic NISS Global Budget Scheduler
 // ---------------------------------------------------------------------------
 
 function main(): void {
@@ -1564,65 +2014,192 @@ function main(): void {
     jobs.push(createCubeJob(id, parseFacelets(facelets)));
   }
 
-  // Deterministic global work cap across the entire set (~25-29s locally, safe margin under 60s)
+  // Deterministic global work cap across the entire set (~34-39s locally, safe margin under 60s)
   const TOTAL_BUDGET = jobs.length * 2_400_000;
   let globalUsed = 0;
 
-  // Stage 1: Exhaust Phase 1 depths d1 = 0..12 on every cube (~200-400K nodes/cube).
-  // Guarantees every cube has a valid solution and completes d1 <= 12 with zero wasted work.
+  // Stage 1: Standard two-phase d1 = 0..12 (a = 0) on every cube.
+  // Guarantees every cube has a valid solution rapidly (~1.5-2.5M work total).
   for (const job of jobs) {
-    const res = searchWithCap(job, 0, 12, 29, 800_000, false);
-    globalUsed += res.nodes;
+    const res = searchNiss(job, 0, 0, 12, 29, 800_000, false);
+    globalUsed += res.work;
     if (job.bestSolution === null) {
-      const fb = searchWithCap(job, 0, 12, 34, Number.MAX_SAFE_INTEGER, true);
-      globalUsed += fb.nodes;
+      const fb = searchNiss(job, 0, 0, 12, 34, Number.MAX_SAFE_INTEGER, true);
+      globalUsed += fb.work;
     }
   }
 
-  // Stage 2: Search d1 = 13 cleanly (once per cube, no redundant re-searching!),
-  // prioritizing cubes with the longest current solutions first.
-  // Capping capLen at min(bestLen - 1, 18) activates 3-axis optimal pruning immediately.
+  // Stage 2: Fast NISS d1Tot <= 12 (a = 1..5, single pass per a) on cubes with bestLen >= 17.
+  // Covers every cyclic G1-block offset with tiny tree size (~2-4M work total),
+  // reserving budget for deeper d1 = 13/14 search on harder cubes.
   if (globalUsed < TOTAL_BUDGET) {
-    const stage2Jobs = jobs
-      .filter((j) => j.bestLen >= 16)
-      .sort((a, b) => (b.bestLen - a.bestLen) || (a.id < b.id ? -1 : 1));
-    let s2Rem = Math.floor((TOTAL_BUDGET - globalUsed) * 0.80);
-    for (let i = 0; i < stage2Jobs.length; i++) {
-      const job = stage2Jobs[i];
-      if (globalUsed >= TOTAL_BUDGET || s2Rem <= 0) break;
-      const cap = Math.min(job.bestLen - 1, 18);
-      const maxForCube = job.bestLen >= 18 ? 3_500_000 : job.bestLen === 17 ? 2_000_000 : 600_000;
-      const share = Math.min(
-        maxForCube,
-        Math.max(1, Math.floor(s2Rem / (stage2Jobs.length - i)) * 2),
-        s2Rem,
-        TOTAL_BUDGET - globalUsed,
-      );
-      const res = searchWithCap(job, 13, 13, cap, share, false);
-      globalUsed += res.nodes;
-      s2Rem -= res.nodes;
-    }
-  }
-
-  // Stage 3: Spend all remaining budget on d1 = 14, focusing on cubes still at >= 17 moves.
-  if (globalUsed < TOTAL_BUDGET) {
-    const stage3Jobs = jobs
+    const s2Jobs = jobs
       .filter((j) => j.bestLen >= 17)
       .sort((a, b) => (b.bestLen - a.bestLen) || (a.id < b.id ? -1 : 1));
-    const wOf = (len: number): number => (len >= 19 ? 20 : len === 18 ? 10 : 3);
-    let remWeight = 0;
-    for (const j of stage3Jobs) remWeight += wOf(j.bestLen);
+    for (const job of s2Jobs) {
+      if (globalUsed >= TOTAL_BUDGET) break;
+      for (let a = 1; a <= 4; a++) {
+        if (globalUsed >= TOTAL_BUDGET || job.bestLen < 17) break;
+        const cap = Math.min(job.bestLen - 1, 18);
+        const share = Math.min(400_000, TOTAL_BUDGET - globalUsed);
+        const res = searchNiss(job, a, 0, 12 - a, cap, share, false);
+        globalUsed += res.work;
+      }
+      if (globalUsed < TOTAL_BUDGET && job.bestLen >= 17) {
+        const cap = Math.min(job.bestLen - 1, 18);
+        const share = Math.min(400_000, TOTAL_BUDGET - globalUsed);
+        const res = searchNiss(job, 5, 0, 7, cap, share, false);
+        globalUsed += res.work;
+      }
+    }
+  }
 
-    for (let i = 0; i < stage3Jobs.length; i++) {
-      const job = stage3Jobs[i];
+  // Optimal NISS split ordering by smallest tree size + lowest premove overhead:
+  // a = 2, 3, 4, 5 are ~35% smaller than a = 0 because both A and B end on non-G1 boundaries.
+  const SPLIT_ORDER_13 = [2, 3, 4, 5, 1, 0];
+  const SPLIT_ORDER_14 = [2, 3, 4, 5, 1, 0];
+
+  // Stage 3a: NISS d1Tot = 13 on all cubes still >= 18 moves.
+  // For 18-move cubes (cap=17), all 6 splits exhaust in ~3.5-5.5M work;
+  // for >= 19 cubes, cap=18 drops directly to <= 18 and tightens effectiveCap automatically.
+  if (globalUsed < TOTAL_BUDGET) {
+    const s3aJobs = jobs
+      .filter((j) => j.bestLen >= 18)
+      .sort((a, b) => (b.bestLen - a.bestLen) || (a.id < b.id ? -1 : 1));
+    let s3aPool = Math.floor((TOTAL_BUDGET - globalUsed) * 0.65);
+    for (let i = 0; i < s3aJobs.length; i++) {
+      const job = s3aJobs[i];
+      if (globalUsed >= TOTAL_BUDGET || s3aPool <= 0) break;
+      const cubeShare = Math.min(
+        5_500_000,
+        Math.max(1, Math.floor((s3aPool / (s3aJobs.length - i)) * 1.4)),
+        s3aPool,
+        TOTAL_BUDGET - globalUsed,
+      );
+      let cubeUsed = 0;
+      for (let ai = 0; ai < SPLIT_ORDER_13.length; ai++) {
+        if (cubeUsed >= cubeShare || globalUsed >= TOTAL_BUDGET || job.bestLen <= 16) break;
+        const a = SPLIT_ORDER_13[ai];
+        const cap = Math.min(job.bestLen - 1, 18);
+        const perSplitCap = cap >= 18 ? 1_000_000 : 1_500_000;
+        const aShare = Math.min(perSplitCap, cubeShare - cubeUsed, TOTAL_BUDGET - globalUsed);
+        const res = searchNiss(job, a, 13 - a, 13 - a, cap, aShare, false);
+        cubeUsed += res.work;
+        globalUsed += res.work;
+        s3aPool -= res.work;
+      }
+    }
+  }
+
+  // Stage 3b: NISS d1Tot = 13 on cubes at 17 moves (cap = 16).
+  // If any >= 18 cube remains for Stage 4, reserve >= 70% of remaining budget for Stage 4.
+  if (globalUsed < TOTAL_BUDGET) {
+    const hasHardLeft = jobs.some((j) => j.bestLen >= 18);
+    const s3bJobs = jobs
+      .filter((j) => j.bestLen === 17)
+      .sort((a, b) => (a.id < b.id ? -1 : 1));
+    let s3bPool = Math.floor((TOTAL_BUDGET - globalUsed) * (hasHardLeft ? 0.30 : 0.75));
+    for (let i = 0; i < s3bJobs.length; i++) {
+      const job = s3bJobs[i];
+      if (globalUsed >= TOTAL_BUDGET || s3bPool <= 0) break;
+      const cubeShare = Math.min(
+        1_600_000,
+        Math.max(1, Math.floor(s3bPool / (s3bJobs.length - i))),
+        s3bPool,
+        TOTAL_BUDGET - globalUsed,
+      );
+      let cubeUsed = 0;
+      for (let ai = 0; ai < SPLIT_ORDER_13.length; ai++) {
+        if (cubeUsed >= cubeShare || globalUsed >= TOTAL_BUDGET || job.bestLen <= 16) break;
+        const a = SPLIT_ORDER_13[ai];
+        const aShare = Math.min(
+          Math.max(1, Math.floor(((cubeShare - cubeUsed) * 3) / (2 * (SPLIT_ORDER_13.length - ai)))),
+          cubeShare - cubeUsed,
+          TOTAL_BUDGET - globalUsed,
+        );
+        const res = searchNiss(job, a, 13 - a, 13 - a, 16, aShare, true);
+        cubeUsed += res.work;
+        globalUsed += res.work;
+        s3bPool -= res.work;
+      }
+    }
+  }
+
+  // Stage 4: Deep NISS d1Tot = 14 spending remaining budget on cubes still >= 18.
+  // Weights >= 19 cubes 3x higher than 18-move cubes; on >= 19 cubes tries fast cap = 16 first
+  // (2.5M/split) before cap = 17 (5.5M/split) and cap = 18 rescue.
+  if (globalUsed < TOTAL_BUDGET) {
+    const s4Jobs = jobs
+      .filter((j) => j.bestLen >= 18)
+      .sort((a, b) => (b.bestLen - a.bestLen) || (a.id < b.id ? -1 : 1));
+    const wOf = (len: number): number => (len >= 19 ? 3 : 1);
+    let remWeight = 0;
+    for (const j of s4Jobs) remWeight += wOf(j.bestLen);
+
+    for (let i = 0; i < s4Jobs.length; i++) {
+      const job = s4Jobs[i];
       if (globalUsed >= TOTAL_BUDGET || remWeight <= 0) break;
       const w = wOf(job.bestLen);
       const remPool = TOTAL_BUDGET - globalUsed;
-      const share = Math.min(Math.max(1, Math.floor((remPool * w) / remWeight)), remPool);
+      const cubeShare = Math.min(remPool, Math.max(1, Math.floor((remPool * w) / remWeight)));
       remWeight -= w;
-      const cap = Math.min(job.bestLen - 1, 18);
-      const res = searchWithCap(job, 14, 14, cap, share, false);
-      globalUsed += res.nodes;
+      let cubeUsed = 0;
+
+      // Fast cap = 16 pass on any cube still >= 19 (tree is ~6x smaller than cap = 17)
+      if (job.bestLen >= 19) {
+        for (let ai = 0; ai < 3; ai++) {
+          if (cubeUsed >= cubeShare || globalUsed >= TOTAL_BUDGET || job.bestLen <= 16) break;
+          const a = SPLIT_ORDER_14[ai];
+          const aShare = Math.min(2_500_000, cubeShare - cubeUsed, TOTAL_BUDGET - globalUsed);
+          const res = searchNiss(job, a, 14 - a, 14 - a, 16, aShare, true);
+          cubeUsed += res.work;
+          globalUsed += res.work;
+        }
+      }
+
+      // Main cap = 17 pass giving each split enough budget to search all 6 orientations cleanly
+      for (let ai = 0; ai < SPLIT_ORDER_14.length; ai++) {
+        if (cubeUsed >= cubeShare || globalUsed >= TOTAL_BUDGET || job.bestLen <= 17) break;
+        const a = SPLIT_ORDER_14[ai];
+        const aShare = Math.min(5_500_000, cubeShare - cubeUsed, TOTAL_BUDGET - globalUsed);
+        const res = searchNiss(job, a, 14 - a, 14 - a, 17, aShare, true);
+        cubeUsed += res.work;
+        globalUsed += res.work;
+      }
+
+      // If still >= 19, rescue at cap = 18
+      if (job.bestLen >= 19 && cubeUsed < cubeShare && globalUsed < TOTAL_BUDGET) {
+        for (let ai = 0; ai < SPLIT_ORDER_14.length; ai++) {
+          if (cubeUsed >= cubeShare || globalUsed >= TOTAL_BUDGET || job.bestLen <= 18) break;
+          const a = SPLIT_ORDER_14[ai];
+          const aShare = Math.min(cubeShare - cubeUsed, TOTAL_BUDGET - globalUsed);
+          const res = searchNiss(job, a, 14 - a, 14 - a, 18, aShare, true);
+          cubeUsed += res.work;
+          globalUsed += res.work;
+        }
+      }
+    }
+  }
+
+  // Stage 4b: If budget still remains, refine any remaining 17-move cubes at d1Tot = 14 (cap = 16).
+  if (globalUsed < TOTAL_BUDGET) {
+    const s4bJobs = jobs
+      .filter((j) => j.bestLen === 17)
+      .sort((a, b) => (a.id < b.id ? -1 : 1));
+    for (let i = 0; i < s4bJobs.length; i++) {
+      const job = s4bJobs[i];
+      if (globalUsed >= TOTAL_BUDGET) break;
+      const remPool = TOTAL_BUDGET - globalUsed;
+      const cubeShare = Math.max(1, Math.floor(remPool / (s4bJobs.length - i)));
+      let cubeUsed = 0;
+      for (let ai = 0; ai < SPLIT_ORDER_14.length; ai++) {
+        if (cubeUsed >= cubeShare || globalUsed >= TOTAL_BUDGET || job.bestLen <= 16) break;
+        const a = SPLIT_ORDER_14[ai];
+        const aShare = Math.min(2_500_000, cubeShare - cubeUsed, TOTAL_BUDGET - globalUsed);
+        const res = searchNiss(job, a, 14 - a, 14 - a, 16, aShare, true);
+        cubeUsed += res.work;
+        globalUsed += res.work;
+      }
     }
   }
 
